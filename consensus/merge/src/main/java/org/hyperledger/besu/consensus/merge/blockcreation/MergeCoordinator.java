@@ -76,6 +76,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -120,6 +122,8 @@ public class MergeCoordinator implements MergeMiningCoordinator, BadChainListene
   private int maxChainMoveInForkChoice = DEFAULT_MAX_CHAIN_MOVE_IN_FORK_CHOICE;
   private final AtomicReference<CompletableFuture<Void>> backwardSyncWithFinalizedUpdate =
       new AtomicReference<>();
+
+  private final Cache<Hash, ValidatedBlock> validatedBlockCache;
 
   /**
    * Instantiates a new Merge coordinator.
@@ -248,6 +252,10 @@ public class MergeCoordinator implements MergeMiningCoordinator, BadChainListene
       getDefaultGasLimit(protocolSchedule).ifPresent(miningParams::setTargetGasLimit);
     }
     this.miningConfiguration = miningParams;
+    this.validatedBlockCache =
+        CacheBuilder.newBuilder()
+            .maximumSize(miningParams.getUnstable().getPosValidatedBlockCacheSize())
+            .build();
 
     this.mergeBlockCreatorFactory = mergeBlockCreatorFactory;
     this.mempoolPrewarmer = mempoolPrewarmer;
@@ -910,16 +918,21 @@ public class MergeCoordinator implements MergeMiningCoordinator, BadChainListene
     final var chain = protocolContext.getBlockchain();
     try {
       final var validationResult =
-          protocolSchedule
-              .getByBlockHeader(block.getHeader())
-              .getBlockValidator()
-              .validateAndProcessBlockDeferringTrieLog(
-                  protocolContext,
-                  block,
-                  HeaderValidationMode.FULL,
-                  HeaderValidationMode.NONE,
-                  blockAccessList,
-                  inclusionListTransactions);
+          Optional.ofNullable(validatedBlockCache.getIfPresent(block.getHash()))
+              .filter(validated -> validated.blockAccessList().equals(blockAccessList))
+              .map(ValidatedBlock::result)
+              .orElseGet(
+                  () ->
+                      protocolSchedule
+                          .getByBlockHeader(block.getHeader())
+                          .getBlockValidator()
+                          .validateAndProcessBlockDeferringTrieLog(
+                              protocolContext,
+                              block,
+                              HeaderValidationMode.FULL,
+                              HeaderValidationMode.NONE,
+                              blockAccessList,
+                              inclusionListTransactions));
       validationResult
           .getYield()
           .ifPresentOrElse(
@@ -936,6 +949,9 @@ public class MergeCoordinator implements MergeMiningCoordinator, BadChainListene
       mempoolPrewarmer.ifPresent(prewarmer -> blockWriter.execute(prewarmer::executionEnded));
     }
   }
+
+  private record ValidatedBlock(
+      Optional<BlockAccessList> blockAccessList, BlockProcessingResult result) {}
 
   @Override
   public ForkchoiceResult updateForkChoice(
